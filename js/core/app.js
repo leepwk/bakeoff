@@ -53,10 +53,6 @@ function normaliseName(name) {
   return (name || "").trim().replace(/\s+/g, " ");
 }
 
-function normaliseNameKey(name) {
-  return normaliseName(name).toLowerCase();
-}
-
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>'\"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[ch]));
 }
@@ -131,20 +127,30 @@ async function loadData() {
   state.activeBakers = state.bakers.filter((b) => b.is_active);
 }
 
-function renderPredictionForm() {
-  const selectedWeekId = currentWeekId({ includeLocked: false });
-  fillWeekSelect($("weekSelect"), {
-    selectedWeekId,
-    includeLocked: false,
-    showLockedLabel: false,
-    emptyLabel: "No open weeks",
-  });
+function isFinalWeek(week, weeks = state.weeks) {
+  if (!week || !weeks.length) return false;
+  const finalWeekNumber = Math.max(...weeks.map((item) => Number(item.week_number)));
+  return Number(week.week_number) === finalWeekNumber;
+}
 
+function renderPredictionForm() {
+  const currentWeek = state.weeks.find((week) => week.is_current && !week.is_locked);
+  const weekField = $("weekSelect");
+  weekField.value = currentWeek
+    ? weekLocks.label(currentWeek, { showLockedLabel: false })
+    : "No open current week";
+  weekField.dataset.weekId = currentWeek?.id || "";
+
+  fillPlayerSelect($("playerSelect"));
   fillBakerSelect($("technicalGuess"), state.activeBakers);
   fillBakerSelect($("starBakerGuess"), state.activeBakers);
-  fillBakerSelect($("eliminatedGuess"), state.activeBakers);
+  const finalWeek = isFinalWeek(currentWeek);
+  const eliminatedSelect = $("eliminatedGuess");
+  fillBakerSelect(eliminatedSelect, state.activeBakers, {
+    blankLabel: finalWeek ? "No elimination" : "Choose baker",
+  });
+  eliminatedSelect.required = !finalWeek;
   fillBakerSelect($("handshakeGuess"), state.activeBakers, { blankLabel: "No handshake guess" });
-  if (typeof loadPlayerNameOptions === "function") loadPlayerNameOptions();
 }
 
 function renderAdminForms() {
@@ -157,6 +163,8 @@ function renderAdminForms() {
   updateWeekLockButton();
 
   fillBakerSelect($("actualTechnical"), state.bakers, { blankLabel: "Choose baker" });
+  fillBakerSelect($("actualTechnicalSecond"), state.bakers, { blankLabel: "Choose baker" });
+  fillBakerSelect($("actualTechnicalThird"), state.bakers, { blankLabel: "Choose baker" });
   fillBakerSelect($("actualStarBaker"), state.bakers, { blankLabel: "Choose baker" });
   fillBakerSelect($("actualEliminated"), state.bakers, { blankLabel: "Choose baker" });
   renderActualHandshakeCheckboxes(state.bakers);
@@ -260,38 +268,49 @@ async function toggleWeekLock(event) {
   }
 }
 
-async function findPlayerByName(name) {
-  const cleanName = normaliseName(name);
-  if (!cleanName) throw new Error("Enter your player name.");
-  const players = state.players.length ? state.players : await bakeoffApi.getPlayers();
-  return players.find((player) => normaliseNameKey(player.name) === normaliseNameKey(cleanName)) || null;
-}
-
-async function getOrCreatePlayer(name) {
-  const cleanName = normaliseName(name);
-  const existing = await findPlayerByName(cleanName);
-  if (existing) return existing;
-  return bakeoffApi.createPlayer(cleanName);
-}
-
 async function savePrediction(event) {
   event.preventDefault();
 
-  const weekId = $("weekSelect").value;
-  if (!weekId) return setText("predictionStatus", "No open weeks are available for picks.", true);
-  if (weekLocks.isLocked(state.weeks, weekId)) {
-    return setText("predictionStatus", "This week is locked, so picks can no longer be updated.", true);
+  const playerId = $("playerSelect").value;
+  const weekId = $("weekSelect").dataset.weekId || "";
+  if (!playerId) return setText("predictionStatus", "Choose a player.", true);
+  const currentWeek = state.weeks.find((week) => week.is_current);
+  if (!currentWeek || currentWeek.is_locked) {
+    return setText("predictionStatus", "No open current week is available for picks.", true);
+  }
+  if (weekId !== currentWeek.id) {
+    return setText("predictionStatus", "Picks can only be saved for the current week.", true);
+  }
+
+  const starBakerId = $("starBakerGuess").value;
+  const eliminatedBakerId = $("eliminatedGuess").value;
+  if (!isFinalWeek(currentWeek) && !eliminatedBakerId) {
+    return setText("predictionStatus", "Choose an eliminated baker.", true);
+  }
+  if (starBakerId && eliminatedBakerId && starBakerId === eliminatedBakerId) {
+    return setText("predictionStatus", "Star Baker and Eliminated cannot be the same baker.", true);
   }
 
   setText("predictionStatus", "Saving...");
   try {
-    const player = await getOrCreatePlayer($("playerName").value);
+    // Recheck the admin-selected week before submitting, in case it changed since loading.
+    const latestWeeks = await bakeoffApi.getWeeks();
+    const latestCurrentWeek = latestWeeks.find((week) => week.is_current);
+    if (!latestCurrentWeek || latestCurrentWeek.is_locked) {
+      throw new Error("No open current week is available for picks.");
+    }
+    if (weekId !== latestCurrentWeek.id) {
+      throw new Error("The current week has changed. Refresh the page before saving picks.");
+    }
+    if (!isFinalWeek(latestCurrentWeek, latestWeeks) && !eliminatedBakerId) {
+      throw new Error("An eliminated baker is required for this week. Refresh the page.");
+    }
     await bakeoffApi.savePrediction({
-      player_id: player.id,
+      player_id: playerId,
       week_id: weekId,
       technical_winner_baker_id: $("technicalGuess").value,
-      star_baker_id: $("starBakerGuess").value,
-      eliminated_baker_id: $("eliminatedGuess").value,
+      star_baker_id: starBakerId,
+      eliminated_baker_id: eliminatedBakerId || null,
       handshake_baker_id: $("handshakeGuess").value || null,
       updated_at: new Date().toISOString(),
     });
@@ -303,15 +322,14 @@ async function savePrediction(event) {
 }
 
 async function loadExistingPrediction() {
-  const weekId = $("weekSelect").value;
+  const playerId = $("playerSelect").value;
+  const weekId = $("weekSelect").dataset.weekId || "";
+  if (!playerId) return setText("predictionStatus", "Choose a player.", true);
   if (!weekId) return setText("predictionStatus", "No open weeks are available for picks.", true);
 
   setText("predictionStatus", "Loading...");
   try {
-    const player = await findPlayerByName($("playerName").value);
-    if (!player) throw new Error("No picks found for that player name yet.");
-
-    const prediction = await bakeoffApi.getPrediction(player.id, weekId);
+    const prediction = await bakeoffApi.getPrediction(playerId, weekId);
     if (!prediction) throw new Error("No picks found for this week yet.");
 
     $("technicalGuess").value = prediction.technical_winner_baker_id || "";

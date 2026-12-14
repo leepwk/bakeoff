@@ -122,7 +122,7 @@ window.bakeoffApi = {
   },
 
   async getLeaderboard() {
-    const res = await state.supabase.from("leaderboard").select("player_name,total_points,position,avatar_path");
+    const res = await state.supabase.from("leaderboard").select("player_id,player_name,total_points,correct_picks,position,avatar_path");
     if (res.error) throw res.error;
     return res.data || [];
   },
@@ -139,7 +139,7 @@ window.bakeoffApi = {
   async getResult(weekId) {
     const res = await state.supabase
       .from("results")
-      .select("id, technical_winner_baker_id, star_baker_id, eliminated_baker_id")
+      .select("id, technical_winner_baker_id, technical_second_baker_id, technical_third_baker_id, star_baker_id, eliminated_baker_id")
       .eq("week_id", weekId)
       .maybeSingle();
     if (res.error) throw res.error;
